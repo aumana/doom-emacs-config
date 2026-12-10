@@ -95,11 +95,11 @@
 (package! graphviz-dot-mode)
 ;; CFEngine policy files. The cfengine3-mode package is included with Emacs, but I also install org-babel support.
 (package! ob-cfengine3)
-;; Fish shell.
-(package! fish-mode)
-;; Elvish shell, with support for org-babel.
-(package! elvish-mode)
-(package! ob-elvish)
+;; Fish shell (uncomment if needed)
+;; (package! fish-mode)
+;; Elvish shell (uncomment if needed)
+;; (package! elvish-mode)
+;; (package! ob-elvish)
 ;; mermaid package for org mode babel
 (package! ob-mermaid)
 ;; mermaid package for .md files
@@ -122,8 +122,8 @@
 (package! org-jira)
 ;; ox-jira to export in Jira markup format.
 (package! ox-jira)
-;; Org Bullets package
-(package! org-bullets)
+;; org-bullets replaced by org-modern
+;; (package! org-bullets)
 ;; Olivetti mode package
 (package! olivetti)
 ;; Enhance the look of org-mode buffers with better styling
