@@ -116,15 +116,16 @@
 (package! graphviz-dot-mode)
 ;; CFEngine policy files. The cfengine3-mode package is included with Emacs, but I also install org-babel support.
 (package! ob-cfengine3)
-;; Fish shell.
-(package! fish-mode)
-;; Elvish shell, with support for org-babel.
-(package! elvish-mode)
-(package! ob-elvish)
+;; Fish shell (uncomment if needed)
+;; (package! fish-mode)
+;; Elvish shell (uncomment if needed)
+;; (package! elvish-mode)
+;; (package! ob-elvish)
 ;; mermaid package for org mode babel
 (package! ob-mermaid)
 ;; mermaid package for .md files
 (package! markdown-mermaid :recipe (:host github :repo "pasunboneleve/markdown-mermaid"))
+;; mermaid major mode declared above with its recipe
 ;; Tangle-on-save has revolutionized my literate programming workflow. It automatically runs org-babel-tangle upon saving any org-mode buffer, which means the resulting files will be automatically kept up to date. For a while I did this by manually adding org-babel-tangle to the after-save hook in Org mode, but now I use the org-auto-tangle package, which does this asynchronously and selectively for each Org file where it is desired.
 (package! org-auto-tangle)
 ;; I’m also testing org-ql for structured queries on Org documents.
@@ -141,8 +142,8 @@
 (package! org-jira)
 ;; ox-jira to export in Jira markup format.
 (package! ox-jira)
-;; Org Bullets package
-(package! org-bullets)
+;; org-bullets replaced by org-modern
+;; (package! org-bullets)
 ;; Olivetti mode package
 (package! olivetti)
 ;; Enhance the look of org-mode buffers with better styling

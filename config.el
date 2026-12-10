@@ -14,15 +14,131 @@
 ;; Load variable abstractions for multi-platform support
 (load! "modules/00-vars")
 
-;; configuration for agent-sell https://github.com/xenodium/agent-shell
-(require 'acp)
-(require 'agent-shell)
-(setq agent-shell-google-authentication
-      (agent-shell-google-make-authentication :login t))
-(setq agent-shell-openai-authentication
-      (agent-shell-openai-make-authentication :login t))
-(setq agent-shell-qwen-authentication
-      (agent-shell-qwen-make-authentication :login t))
+;; configuration for agent-shell https://github.com/xenodium/agent-shell
+;; Claude Code via Claude subscription (no API key); start with M-x agent-shell-anthropic-start-claude-code
+(after! agent-shell
+  (require 'acp)
+  (require 'agent-shell-pi)
+  (setq agent-shell-anthropic-authentication
+        (agent-shell-anthropic-make-authentication :login t))
+  (setq agent-shell-google-authentication
+        (agent-shell-google-make-authentication :login t))
+  (setq agent-shell-openai-authentication
+        (agent-shell-openai-make-authentication :login t))
+  (setq agent-shell-qwen-authentication
+        (agent-shell-qwen-make-authentication :login t))
+
+  (defvar zz/agent-shell-pi-default-model-id
+    "openrouter/~deepseek/deepseek-flash-latest"
+    "Default model ID for Pi inside `agent-shell'.")
+
+  ;; Lazily inject OPENROUTER_API_KEY from ~/.authinfo.gpg when starting Pi.
+  (defun zz/agent-shell-pi-ensure-openrouter-env (&rest _)
+    "Populate `agent-shell-pi-environment' with `OPENROUTER_API_KEY' from auth-source."
+    (unless (seq-some (lambda (entry) (string-prefix-p "OPENROUTER_API_KEY=" entry))
+                      agent-shell-pi-environment)
+      (when-let* ((key (auth-source-pick-first-password :host "openrouter.ai")))
+        (setq agent-shell-pi-environment
+              (append (agent-shell-make-environment-variables
+                       "OPENROUTER_API_KEY" key)
+                      agent-shell-pi-environment)))))
+
+  ;; pi-acp implements ACP session/set_config_option instead of session/set_model.
+  (defun zz/agent-shell-pi-request-decorator (request)
+    "Translate `session/set_model' to `session/set_config_option' for `pi-acp'."
+    (if (equal (map-elt request :method) "session/set_model")
+        (let ((params (map-elt request :params)))
+          `((:method . "session/set_config_option")
+            (:params . ((sessionId . ,(map-elt params 'sessionId))
+                        (configId . "model")
+                        (value . ,(map-elt params 'modelId))))))
+      request))
+
+  (defun zz/agent-shell-pi-alist-set (alist key val)
+    "Return ALIST with KEY set to VAL."
+    (let ((cell (assq key alist)))
+      (if cell
+          (progn (setcdr cell val) alist)
+        (cons (cons key val) alist))))
+
+  (defun zz/agent-shell-pi-wrap-client (orig-fn &rest args)
+    "Attach Pi request translation decorator to client from ORIG-FN."
+    (let* ((client (apply orig-fn args))
+           (existing (cdr (assq :outgoing-request-decorator client)))
+           (decorator (if existing
+                          (lambda (req)
+                            (funcall existing (zz/agent-shell-pi-request-decorator req)))
+                        #'zz/agent-shell-pi-request-decorator)))
+      (zz/agent-shell-pi-alist-set client :outgoing-request-decorator decorator)))
+
+  (defun zz/agent-shell-pi-apply-default-model (config)
+    "Set :default-model-id on Pi CONFIG when `zz/agent-shell-pi-default-model-id' is set."
+    (zz/agent-shell-pi-alist-set
+     config :default-model-id (lambda () zz/agent-shell-pi-default-model-id)))
+
+  ;; `pi-acp' sends its startup banner (skills/extensions listing) as a
+  ;; `session/update' agent message right after `session/new'.  Agent-shell
+  ;; appends it after the initial prompt, so the buffer ends in read-only
+  ;; output with no input area and every keystroke fails.  Append a fresh
+  ;; prompt once initialization settles.
+  (defun zz/agent-shell-pi-ensure-input-area (&optional buffer)
+    "Append a Pi prompt to BUFFER when output consumed its input area."
+    (let ((buffer (or buffer (current-buffer))))
+      (when (buffer-live-p buffer)
+        (with-current-buffer buffer
+          (when (and (derived-mode-p 'agent-shell-mode)
+                     (eq (map-nested-elt (agent-shell--state) '(:agent-config :identifier)) 'pi)
+                     (not (shell-maker-busy))
+                     comint-last-prompt
+                     (< (cdr comint-last-prompt) (point-max))
+                     (text-property-not-all (cdr comint-last-prompt) (point-max) 'read-only nil))
+            (let ((inhibit-read-only t))
+              (shell-maker-finish-output :config shell-maker--config :success t)
+              (goto-char (point-max))))))))
+
+  (defun zz/agent-shell-pi-watch-initialization (orig-fn &rest args)
+    "Schedule a Pi input-area check after ORIG-FN emits an init event."
+    (let ((buffer (current-buffer))
+          (event (plist-get args :event)))
+      (prog1 (apply orig-fn args)
+        (when (memq event '(init-finished prompt-ready))
+          (dolist (delay '(0.5 3))
+            (run-with-timer delay nil #'zz/agent-shell-pi-ensure-input-area buffer))))))
+
+  (advice-add 'agent-shell-pi-make-client :before #'zz/agent-shell-pi-ensure-openrouter-env)
+  (advice-add 'agent-shell-pi-make-client :around #'zz/agent-shell-pi-wrap-client)
+  (advice-add 'agent-shell-pi-make-agent-config :filter-return #'zz/agent-shell-pi-apply-default-model)
+  (advice-add 'agent-shell--emit-event :around #'zz/agent-shell-pi-watch-initialization)
+  (when-let* ((pi-config (seq-find (lambda (cfg) (eq (cdr (assq :identifier cfg)) 'pi))
+                                   agent-shell-agent-configs)))
+    (zz/agent-shell-pi-apply-default-model pi-config)))
+
+;;; --- AGENT-SHELL KEYBINDINGS -----------------------------------------------
+;; agent-shell ships buffer-local keys (C-c C-v etc.) and its own transient menu,
+;; but no leader bindings, so its commands were only reachable via `SPC :'.
+(after! agent-shell
+  (map! :leader
+        (:prefix ("A" . "agent-shell")
+         :desc "Start / dwim" "a" #'agent-shell
+         :desc "Toggle shell" "b" #'agent-shell-toggle
+         :desc "New shell" "N" #'agent-shell-new-shell
+         :desc "New temp shell" "t" #'agent-shell-new-temp-shell
+         :desc "Fork session" "f" #'agent-shell-fork
+         :desc "Resume session" "r" #'agent-shell-resume-session
+         :desc "Set model" "v" #'agent-shell-set-session-model
+         :desc "Set mode" "M" #'agent-shell-set-session-mode
+         :desc "Cycle modes" "m" #'agent-shell-cycle-session-mode
+         :desc "Interrupt" "k" #'agent-shell-interrupt
+         :desc "Send dwim" "d" #'agent-shell-send-dwim
+         :desc "Send file" "F" #'agent-shell-send-file
+         :desc "Compose prompt" "w" #'agent-shell-prompt-compose
+         :desc "Insert file" "@" #'agent-shell-insert-file
+         :desc "Insert shell output" "!" #'agent-shell-insert-shell-command-output
+         :desc "Copy session id" "y" #'agent-shell-copy-session-id
+         :desc "Pi (OpenRouter)" "p" #'agent-shell-pi-start-agent
+         :desc "Claude Code" "c" #'agent-shell-anthropic-start-claude-code
+         :desc "ACP logs" "l" #'agent-shell-view-acp-logs
+         :desc "Command menu" "?" #'agent-shell-help-menu)))
 
 ;;; --- TTY SAFETY GUARDS -----------------------------------------------------
 (defvar zz/is-tty (not (display-graphic-p)))
@@ -49,17 +165,6 @@
   (when (featurep 'posframe)
     (setq posframe-arghandler #'ignore)))
 
-;;; --- COMPLETION STACK IN TTY ----------------------------------------------
-(when zz/is-tty
-  ;; Ivy/Counsel display tweaks that play nicely in terminal
-  (with-eval-after-load 'ivy
-    (setq ivy-use-virtual-buffers t
-          ivy-count-format "(%d/%d) "
-          ivy-initial-inputs-alist nil
-          ivy-height 15))
-  (with-eval-after-load 'counsel
-    (setq counsel-rg-base-command
-          "rg -S --no-heading --line-number --color never %s")))
 
 ;;--- macOS ENV IMPORT ------------------------------------------------------
 ;; (when (eq system-type 'darwin)
@@ -78,22 +183,17 @@
               (unless (display-graphic-p frame)
                 (setq doom-modeline-icon nil)))))  ;; add more TTY-only tweaks here if needed
 
-;; Change the Mac modifiers to my liking. I also disable passing Control characters to the system, to avoid that C-M-space launches the Character viewer instead of running mark-sexp.
-(cond ((featurep :system 'macos)
-       (setq mac-command-modifier       'meta
-             mac-option-modifier        'alt
-             mac-right-option-modifier  nil
-             mac-pass-control-to-system t)))
-
-(when (and (eq system-type 'darwin) (display-graphic-p))
-  ;; Cocoa/NS Emacs (Emacs.app)
-  (when (boundp 'ns-alternate-modifier)        (setq ns-alternate-modifier 'meta))
-  (when (boundp 'ns-right-alternate-modifier)  (setq ns-right-alternate-modifier 'none))
-
-  ;; Yamamoto emacs-mac port (if you ever switch builds)
-  (when (boundp 'mac-option-modifier)          (setq mac-option-modifier 'meta))
-  (when (boundp 'mac-right-option-modifier)    (setq mac-right-option-modifier 'none))
-  )
+;; macOS modifier keys: Command = Meta (matches Linux Alt = Meta),
+;; Option = none (passthrough for special characters / accents).
+;; Covers both NS (Emacs.app) and emacs-mac (Yamamoto) builds.
+(when (featurep :system 'macos)
+  (setq mac-command-modifier      'meta
+        mac-option-modifier       'meta
+        mac-right-option-modifier 'none
+        mac-pass-control-to-system nil)
+  ;; NS-specific variables (Emacs.app)
+  (when (boundp 'ns-alternate-modifier)       (setq ns-alternate-modifier 'meta))
+  (when (boundp 'ns-right-alternate-modifier) (setq ns-right-alternate-modifier 'none)))
 
 ;; When at the beginning of the line, make Ctrl-K remove the whole line, instead of just emptying it.
 (setq kill-whole-line t)
@@ -109,10 +209,19 @@
 (after! auth-source
   (setq auth-sources (nreverse auth-sources)))
 
-;; Some functionality uses this to identify you, e.g. GPG configuration, email
-;; clients, file templates and snippets. It is optional.
-;; (setq user-full-name "John Doe"
-;;       user-mail-address "john@doe.com")
+;; Faster which-key popup (default 1s is slow for power users)
+(after! which-key
+  (setq which-key-idle-delay 0.4))
+
+;; More recent files remembered
+(after! recentf
+  (setq recentf-max-saved-items 200))
+
+;; Auto-discover projects under Dropbox
+(after! projectile
+  (setq projectile-project-search-path
+        (list (concat zz/dropbox-root "DUE/4.dev/")
+              (concat zz/dropbox-root "EarthDaily/projects/"))))
 
 ;; Doom exposes five (optional) variables for controlling fonts in Doom:
 ;;
@@ -134,10 +243,21 @@
 ;; refresh your font settings. If Emacs still can't find your font, it likely
 ;; wasn't installed correctly. Font issues are rarely Doom issues!
 
-;; Set base and variable-pitch fonts. I currently like Fira Code and Alegreya (another favorite and my previous choice: ET Book).
+;; Fonts with fallback chains for cross-machine safety
 (when (display-graphic-p)
-  (setq doom-font (font-spec :family "JetBrainsMono Nerd Font Mono" :size 13)
-        doom-variable-pitch-font (font-spec :family "Alegreya Sans" :size 15)
+  (setq doom-font (font-spec :family (cl-find-if #'x-list-fonts
+                                                  '("JetBrainsMono Nerd Font Mono"
+                                                    "JetBrains Mono"
+                                                    "Fira Code"
+                                                    "Consolas"
+                                                    "Courier New"))
+                              :size 13)
+        doom-variable-pitch-font (font-spec :family (cl-find-if #'x-list-fonts
+                                                                 '("Alegreya Sans"
+                                                                   "Source Sans Pro"
+                                                                   "Cantarell"
+                                                                   "Sans Serif"))
+                                             :size 15)
         doom-big-font (font-spec :family "Alegreya Sans" :size 20))
   ;; (after! doom-themes
   ;;   (setq doom-themes-enable-bold t
@@ -382,9 +502,7 @@
                       (org-agenda-skip-function
                        '(org-agenda-skip-entry-if
                          (quote scheduled))))))))))
-;; If you use `org' and don't want your org files in the default location below,
-;; change `org-directory'. It must be set before org loads!
-(setq org-directory "~/Dropbox/org/")
+;; org-directory is set in modules/00-vars.el
 
 ;; Step 1: Configure faces for Org headlines and lists
 ;; My first step was to make org-mode much more readable by using different fonts for headings, hiding some of the markup, and improving list bullets. I took these settings originally from Howard Abrams' excellent Org as a Word Processor article, although I have tweaked them a bit.
@@ -394,58 +512,28 @@
                         '(("^ *\\([-]\\) "
                            (0 (prog1 () (compose-region (match-beginning 1) (match-end 1) "•"))))))
 
-;; Finally, we set up a nice proportional font, in different sizes, for the headlines. The fonts listed will be tried in sequence, and the first one found will be used. My current favorite is ET Book, feel free to add your own:
+;; Variable-pitch and fixed-pitch face setup (GUI only)
 (when (display-graphic-p)
-  (let* ((variable-tuple
-          (cond ((x-list-fonts "Alegreya Sans")         '(:font "Alegreya Sans"))
-                ((x-list-fonts "Source Sans Pro") '(:font "Source Sans Pro"))
-                ((x-list-fonts "Lucida Grande")   '(:font "Lucida Grande"))
-                ((x-list-fonts "Verdana")         '(:font "Verdana"))
-                ((x-family-fonts "Sans Serif")    '(:family "Sans Serif"))
-                (nil (warn "Cannot find a Sans Serif Font.  Install Source Sans Pro."))))
-         (base-font-color     (face-foreground 'default nil 'default))
-         (headline           `(:inherit default :weight bold :foreground ,base-font-color)))
-
+  (let ((mono-family (cl-find-if #'x-list-fonts
+                                  '("JetBrainsMono Nerd Font Mono"
+                                    "JetBrains Mono"
+                                    "Fira Code"
+                                    "Consolas"
+                                    "Courier New")))
+        (sans-family (cl-find-if #'x-list-fonts
+                                  '("Alegreya Sans"
+                                    "Source Sans Pro"
+                                    "Cantarell"
+                                    "Sans Serif"))))
     (custom-theme-set-faces
      'user
-     `(org-level-8 ((t (,@headline ,@variable-tuple))))
-     `(org-level-7 ((t (,@headline ,@variable-tuple))))
-     `(org-level-6 ((t (,@headline ,@variable-tuple))))
-     `(org-level-5 ((t (,@headline ,@variable-tuple))))
-     `(org-level-4 ((t (,@headline ,@variable-tuple :height 1.1))))
-     `(org-level-3 ((t (,@headline ,@variable-tuple :height 1.25))))
-     `(org-level-2 ((t (,@headline ,@variable-tuple :height 1.5))))
-     `(org-level-1 ((t (,@headline ,@variable-tuple :height 1.75))))
-     `(org-document-title ((t (,@headline ,@variable-tuple :height 2.0 :underline nil))))))
+     `(variable-pitch ((t (:family ,sans-family :height 1.15 :weight thin))))
+     `(fixed-pitch ((t (:family ,mono-family :height 1.0))))))
 
-  ;; Step 2: Setting up variable-pitch and fixed-pitch faces
-  ;; My next realization was that Emacs already includes support for displaying proportional fonts with the variable-pitch-mode command. You can try it right now: type M-x variable-pitch-mode and your current buffer will be shown in a proportional font (you can disable it by running variable-pitch-mode again). On my Mac the default variable-pitch font is Helvetica. You can change the font used by configuring the variable-pitch face. You can do this interactively through the customize interface by typing M-x customize-face variable-pitch. At the moment I like Source Sans Pro ET Book.
-
-  ;; As a counterpart to variable-pitch, you need to configure the fixed-pitch face for the text that needs to be shown in a monospaced font. My first instinct was to inherit this from my default face (I use Inconsolata Fira Code), but it seems that this gets remapped when variable-pitch-mode is active, so I had to configure it by hand with the same font as my default face.
-
-  ;; What I would suggest is that you customize the fonts interactively, as you can see live how it looks on your text. You can make the configuration permanent from the customize screen as well. If you want to explicitly set them in your configuration file, you can do it with the custom-theme-set-faces function, like this:
-
-  (custom-theme-set-faces
-   'user
-   '(variable-pitch ((t (:family "Alegreya Sans" :height 180 :weight thin))))
-   '(fixed-pitch ((t ( :family "Fira Code Retina" :height 160)))))
-
-  ;; Tip #1: you can get the LISP expression for your chosen font (the part that looks like ((t (:family ... ))) from the customize-face screen - open the “State” button and choose the “Show Lisp Expression” menu item.
-  ;; Tip #2: if you use a Mac, you can get the value to use for the :family attribute by looking at the “Family” attribute in the Font Book application for the font you want to use.
-  ;; You can enable variable-pitch-mode automatically for org buffers by setting up a hook like this:
-
-  ;; Allow mixed fonts in a buffer. This is particularly useful for Org mode, so I can mix source and prose blocks in the same document. I also manually enable solaire-mode in Org mode as a workaround for font scaling not working properly.
+  ;; Mixed fonts in Org: variable-pitch for prose, fixed-pitch for code blocks
   (use-package! mixed-pitch
     :hook (org-mode . mixed-pitch-mode))
 
-  (after! org
-    ;; Keep these in fixed-pitch even when mixed-pitch-mode is on
-    (custom-set-faces!
-      '(org-table :inherit fixed-pitch)
-      '(org-code  :inherit (shadow fixed-pitch))
-      '(org-block :inherit fixed-pitch)
-      '(org-block-begin-line :inherit (shadow fixed-pitch))
-      '(org-block-end-line   :inherit (shadow fixed-pitch))))
   (after! org
     ;; General Org look & feel
     (setq org-startup-indented t
@@ -456,7 +544,7 @@
       "Toggle hiding/showing of org emphasis markes"
       (interactive)
       (if org-hide-emphasis-markers
-          (set-variable 'org-hide-emphasis-markers nill)
+          (set-variable 'org-hide-emphasis-markers nil)
         (set-variable 'org-hide-emphasis-markers t)))
 
     ;; Headings hierarchy
@@ -513,12 +601,7 @@
   ;; (add-hook! 'org-mode-hook #'solaire-mode)
   (setq mixed-pitch-variable-pitch-cursor nil)
 
-  ;; Step 3: Use long lines and visual-line-mode
-  ;; One thing you will notice right away with proportional fonts is that filling paragraphs no longer makes sense. This is because fill-paragraph works based on the number of characters in a line, but with a proportional font, characters have different widths, so a filled paragraph looks strange:
-  ;; Of course, you can still do it, but there’s a better way. With visual-line-mode enabled, long lines will flow and adjust to the width of the window. This is great for writing prose, because you can choose how wide your lines are by just resizing your window.
-  ;; There is one habit you have to change for this to work: the instinct (at least for me) of pressing M-q every once in a while to readjust the current paragraph. I personally think it’s worth it.
-  ;; You can enable visual-line-mode automatically for org buffers by setting up another hook:
-  (add-hook 'org-mode-hook 'visual-line-mode)
+  ;; visual-line-mode is enabled via andres/org-visual-setup (visual-fill-column hook)
 
   ;; Step 4: Configure faces for specific Org elements
   ;; After all the changes above, you will have nice, proportional fonts in your Org buffers. However, there are some things for which you still want monospace fonts! Things like source blocks, examples, tags and some other markup elements still look better in a fixed-spacing font, in my opinion. Fortunately, org-mode has an extremely granular face selection, so you can easily customize them to have different elements shown in the correct font, color, and size.
@@ -541,39 +624,28 @@
    '(org-verbatim ((t (:inherit (shadow fixed-pitch)))))))
 ;; Update (2019/10/24): updated the settings above based on my latest config. Update (2019/02/24): thanks to Ben for figuring out the fix to the vertical spacing issue noted below. The trick is to set the org-indent face (see above) to inherit from fixed-pitch as well.
 
-;; Insert Org headings at point, not after the current subtree (this is enabled by default by Doom).
-(after! org (setq org-insert-heading-respect-content nil))
-
-;; Enable logging of done tasks, and log stuff into the LOGBOOK drawer by default
+;; Org behavior settings
 (after! org
-  (setq org-log-done t)
-  (setq org-log-into-drawer t))
-
-;; Use the special C-a, C-e and C-k definitions for Org, which enable some special behavior in headings.
-(after! org
-  (setq org-special-ctrl-a/e t)
-  (setq org-special-ctrl-k t))
-
-;; Enable Speed Keys, which allows quick single-key commands when the cursor is placed on a heading. Usually the cursor needs to be at the beginning of a headline line, but defining it with this function makes them active on any of the asterisks at the beginning of the line.
-(after! org
-  (setq org-use-speed-commands
+  (setq org-insert-heading-respect-content nil
+        org-log-done t
+        org-log-into-drawer t
+        org-special-ctrl-a/e t
+        org-special-ctrl-k t
+        org-use-speed-commands
         (lambda ()
           (and (looking-at org-outline-regexp)
-               (looking-back "^\**")))))
-(after! org
-  (map! :map org-mode-map
-        :n "g b" (cmd! (org-emphasize ?*))   ;; bold
-        :n "g i" (cmd! (org-emphasize ?/))   ;; italic
-        :n "g u" (cmd! (org-emphasize ?_))   ;; underline
-        ))
-;; Disable electric-mode, which is now respected by Org and which creates some confusing indentation sometimes.
-(add-hook! org-mode (electric-indent-local-mode -1))
+               (looking-back "^\**"))))
 
-;; configure mermaid client
-(after! org
-  (use-package! ob-mermaid
-    :config
-    (setq ob-mermaid-cli-path "mmdc")))
+  ;; Org keybindings
+  (map! :map org-mode-map
+        :n "g b" (cmd! (org-emphasize ?*))
+        :n "g i" (cmd! (org-emphasize ?/))
+        :n "g u" (cmd! (org-emphasize ?_)))
+
+  ;; Mermaid babel support (ob-mermaid-cli-path set via modules/00-vars.el)
+  (use-package! ob-mermaid))
+
+(add-hook! org-mode (electric-indent-local-mode -1))
 
 
 ;; I really dislike completion of words as I type prose (in code it’s OK), so I disable it in Org:
@@ -583,12 +655,8 @@
   (setq-local company-backends nil))
 (add-hook! org-mode (zz/adjust-org-company-backends))
 
-;;Org visual settings
-;;Enable variable and visual line mode in Org mode by default.
-
-(add-hook! org-mode :append
-           #'visual-line-mode
-           #'variable-pitch-mode)
+;; visual-line-mode: handled by andres/org-visual-setup
+;; variable-pitch: handled by mixed-pitch-mode (keeps code blocks fixed-pitch)
 
 ;; Use org-appear to reveal emphasis markers when moving the cursor over them.
 (use-package! org-appear
@@ -598,32 +666,25 @@
         org-appear-autolinks t
         org-appear-autosubmarkers t))
 
-;; Table usability tweaks
-;; These don’t change looks dramatically, but they make working with tables and formulas feel smoother:
-
+;; Org agenda, refile, and table settings
 (after! org
-  (setq org-table-auto-blank-field t      ;; blank cell on TAB, easy typing
-        org-table-automatic-realign t     ;; auto align on edits
-        org-table-use-standard-references t)) ;; more Excel-like references
+  ;; Table usability
+  (setq org-table-auto-blank-field t
+        org-table-automatic-realign t
+        org-table-use-standard-references t)
 
-;; Capturing and note taking
-;; First, I define where all my Org-captured things can be found.
-(after! org
+  ;; Agenda files
   (setq org-agenda-files
-        (quote ("/Users/aua/Library/CloudStorage/Dropbox/org/aue"
-                "/Users/aua/Library/CloudStorage/Dropbox/org/eda"
-                "/Users/aua/Library/CloudStorage/Dropbox/org/agm"))))
-;; Targets include this file and any file contributing to the agenda - up to 9 levels deep
-(setq org-refile-targets (quote ((nil :maxlevel . 9)
-                                 (org-agenda-files :maxlevel . 9))))
-;; Use full outline paths for refile targets - we file directly with IDO
-(setq org-refile-use-outline-path t)
+        (list (concat zz/dropbox-root "org/aue")
+              (concat zz/dropbox-root "org/eda")
+              (concat zz/dropbox-root "org/agm")))
 
-;; Targets complete directly with IDO
-(setq org-outline-path-complete-in-steps nil)
-
-;; Allow refile to create parent tasks with confirmation
-(setq org-refile-allow-creating-parent-nodes (quote confirm))
+  ;; Refile
+  (setq org-refile-targets '((nil :maxlevel . 9)
+                              (org-agenda-files :maxlevel . 9))
+        org-refile-use-outline-path t
+        org-outline-path-complete-in-steps nil
+        org-refile-allow-creating-parent-nodes 'confirm))
 
 ;; I define some global keybindings to open my frequently-used org files (original tip from Learn how to take notes more efficiently in Org Mode).
 ;; First, I define a helper function to define keybindings that open files. Note that this requires lexical binding to be enabled, so that the lambda creates a closure, otherwise the keybindings don’t work.
@@ -637,9 +698,9 @@
 
 ;;Now I define keybindings to access my commonly-used org files.
 (zz/add-file-keybinding "C-c z w" "~/Work/work.org.gpg" "work.org")
-(zz/add-file-keybinding "C-c z i" "~/org/ideas.org" "ideas.org")
-(zz/add-file-keybinding "C-c z p" "~/org/projects.org" "projects.org")
-(zz/add-file-keybinding "C-c z d" "~/org/diary.org" "diary.org")
+(zz/add-file-keybinding "C-c z i" (concat org-directory "ideas.org") "ideas.org")
+(zz/add-file-keybinding "C-c z p" (concat org-directory "projects.org") "projects.org")
+(zz/add-file-keybinding "C-c z d" (concat org-directory "diary.org") "diary.org")
 
 ;; I’m still trying out org-roam, although I have not figured out very well how it works for my setup.
 ;; (setq org-roam-directory "~/Dropbox/Personal/org-roam/")
@@ -662,11 +723,11 @@
     (org-download-clipboard file)))
 
 (after! org
-  (setq org-download-method 'directory)
-  (setq org-download-image-dir "images")
-  (setq org-download-heading-lvl nil)
-  (setq org-download-timestamp "%Y%m%d-%H%M%S_")
-  (setq org-image-actual-width 300)
+  (setq org-download-method 'directory
+        org-download-image-dir "images"
+        org-download-heading-lvl nil
+        org-download-timestamp "%Y%m%d-%H%M%S_"
+        org-image-actual-width 300)
   (map! :map org-mode-map
         "C-c l a y" #'zz/org-download-paste-clipboard
         "C-M-y" #'zz/org-download-paste-clipboard))
@@ -674,20 +735,7 @@
 ;; Capturing links
 ;; Capturing and creating internal Org links
 ;; I normally use counsel-org-link for linking between headings in an Org document. It shows me a searchable list of all the headings in the current document, and allows selecting one, automatically creating a link to it. Since it doesn’t have a keybinding by default, I give it one.
-(map! :after counsel :map org-mode-map
-      "C-c l l h" #'counsel-org-link)
-
-;; I also configure counsel-outline-display-style so that only the headline title is inserted into the link, instead of its full path within the document.
-(after! counsel
-  (setq counsel-outline-display-style 'title))
-
-;; counsel-org-link uses org-id as its backend which generates IDs using UUIDs, and it uses the ID property to store them. I prefer using human-readable IDs stored in the CUSTOM_ID property of each heading, so we need to make some changes.
-;; First, configure org-id to use CUSTOM_ID if it exists. This affects the links generated by the org-store-link function.
-;; (after! org-id
-;;   ;; Do not create ID if a CUSTOM_ID exists
-;;   (setq org-id-link-to-org-use-id 'create-if-interactive-and-no-custom-id))
-
-;; Second, I override counsel-org-link-action, which is the function that actually generates and inserts the link, with a custom function that computes and inserts human-readable CUSTOM_ID links. This is supported by a few auxiliary functions for generating and storing the CUSTOM_ID.
+;; Helper functions for human-readable CUSTOM_ID links in Org headings.
 (defun zz/make-id-for-title (title)
   "Return an ID based on TITLE."
   (let* ((new-id (replace-regexp-in-string "[^[:alnum:]]" "-" (downcase title))))
@@ -713,20 +761,6 @@ If FORCE is t, always recreate the property."
         ;; otherwise, create it
         (zz/org-custom-id-create)))))
 
-;; Now override counsel-org-link-action
-(after! counsel
-  (defun counsel-org-link-action (x)
-    "Insert a link to X.
-
-X is expected to be a cons of the form (title . point), as passed
-by `counsel-org-link'.
-
-If X does not have a CUSTOM_ID, create it based on the headline
-title."
-    (let* ((id (zz/org-custom-id-get-create (cdr x))))
-      (org-insert-link nil (concat "#" id) (car x)))))
-
-;; Ta-da! Now using counsel-org-link inserts nice, human-readable links.
 
 ;; Capturing links to external applications
 ;; org-mac-link implements the ability to grab links from different Mac apps and insert them in the file. Bind C-c g to call org-mac-grab-link to choose an application and insert a link.
@@ -799,7 +833,7 @@ title."
   :after org
   :config
   ;; where org-gtd will put its files. This value is also the default one.
-  (setq org-gtd-directory "~/Dropbox/org/")
+  (setq org-gtd-directory org-directory)
   ;; package: https://github.com/Malabarba/org-agenda-property
   ;; this is so you can see who an item was delegated to in the agenda
   (setq org-agenda-property-list '("DELEGATED_TO"))
@@ -836,12 +870,13 @@ title."
                  (file (lambda () (org-gtd--path org-gtd-inbox-file-basename)))
                  "* %?\n%U\n\n  %i\n  %a"
                  :kill-buffer t))
-  (add-to-list 'org-capture-templates
-               '("m" "GTD item with link to current Outlook mail message"
-                 entry
-                 (file (lambda () (org-gtd--path org-gtd-inbox-file-basename)))
-                 "* %?\n%U\n\n  %i\n  %(org-mac-outlook-message-get-links)"
-                 :kill-buffer t)))
+  (when IS-MAC
+    (add-to-list 'org-capture-templates
+                 '("m" "GTD item with link to current Outlook mail message"
+                   entry
+                   (file (lambda () (org-gtd--path org-gtd-inbox-file-basename)))
+                   "* %?\n%U\n\n  %i\n  %(org-mac-outlook-message-get-links)"
+                   :kill-buffer t))))
 
 ;; I set up an advice before org-capture to make sure org-gtd and org-capture are loaded, which triggers the setup of the templates above.
 (defadvice! +zz/load-org-gtd-before-capture (&optional goto keys)
@@ -940,7 +975,8 @@ title."
 ;; Avoiding non-Org mode files
 ;; org-pandoc-import is a mode that automates conversions to/from Org mode as much as possible.
 
-(use-package org-pandoc-import)
+(use-package! org-pandoc-import
+  :after org)
 (after! org
   (require 'eww)
 
@@ -1027,37 +1063,32 @@ headlines tagged with :noexport:"
 ;; # Local variables:
 ;; # eval: (add-hook! after-save :append :local (zz/refresh-reveal-prez))
 ;; # end:
-;; Note #1: This is specific to my OS (macOS) and the browser I use (Brave). I will make it more generic in the future, but for now feel free to change it to your needs.
-;; Note #2: the presentation must be already open in the browser, so you must run “Export to reveal.js -> To file and browse” (C-c C-e v b) once by hand.
-(defun zz/refresh-reveal-prez ()
-  ;; Export the file
-  (org-re-reveal-export-to-html)
-  (let* ((slide-list (zz/org-current-headline-number))
-         (slide-str (string-join (mapcar #'number-to-string slide-list) "-"))
-         ;; Determine the filename to use
-         (file (concat (file-name-directory (buffer-file-name))
-                       (org-export-output-file-name ".html" nil)))
-         ;; Final URL including the slide number
-         (uri (concat "file://" file "#/slide-" slide-str))
-         ;; Get the document title
-         (title (cadar (org-collect-keywords '("TITLE"))))
-         ;; Command to reload the browser and move to the correct slide
-         (cmd (concat
-               "osascript -e \"tell application \\\"Brave\\\" to repeat with W in windows
-set i to 0
-repeat with T in (tabs in W)
-set i to i + 1
-if title of T is \\\"" title "\\\" then
-  reload T
-  delay 0.1
-  set URL of T to \\\"" uri "\\\"
-  set (active tab index of W) to i
-end if
-end repeat
-end repeat\"")))
-    ;; Short sleep seems necessary for the file changes to be noticed
-    (sleep-for 0.2)
-    (call-process-shell-command cmd)))
+;; macOS + Brave: export reveal.js, reload browser at current slide.
+;; Activate via local variable: (add-hook! after-save :append :local (zz/refresh-reveal-prez))
+(when IS-MAC
+  (defun zz/refresh-reveal-prez ()
+    (org-re-reveal-export-to-html)
+    (let* ((slide-list (zz/org-current-headline-number))
+           (slide-str (string-join (mapcar #'number-to-string slide-list) "-"))
+           (file (concat (file-name-directory (buffer-file-name))
+                         (org-export-output-file-name ".html" nil)))
+           (uri (concat "file://" file "#/slide-" slide-str))
+           (title (cadar (org-collect-keywords '("TITLE"))))
+           (cmd (concat
+  "osascript -e \"tell application \\\"Brave\\\" to repeat with W in windows
+  set i to 0
+  repeat with T in (tabs in W)
+  set i to i + 1
+  if title of T is \\\"" title "\\\" then
+    reload T
+    delay 0.1
+    set URL of T to \\\"" uri "\\\"
+    set (active tab index of W) to i
+  end if
+  end repeat
+  end repeat\"")))
+      (sleep-for 0.2)
+      (call-process-shell-command cmd))))
 
 ;; Other exporters
 ;; ox-jira to export in Jira markup format.
@@ -1065,8 +1096,8 @@ end repeat\"")))
   :after org)
 
 ;; org-jira for full Jira integration - manage issues from Org mode.
-(make-directory "~/.org-jira" 'ignore-if-exists)
-(setq jiralib-url "https://jira.swisscom.com/")
+;; (make-directory "~/.org-jira" 'ignore-if-exists)
+;; (setq jiralib-url "https://jira.swisscom.com/")
 
 ;; org-special-block-extras to enable additional special block types and their corresponding exports (disabled for now).
 (use-package! org-special-block-extras
@@ -1113,16 +1144,14 @@ end repeat\"")))
   :config
   (setq org-auto-tangle-default t))
 
-;; configure ob-mermaid
-(setq ob-mermaid-cli-path "/Users/aua/.nvm/versions/node/v22.17.0/bin/mmdc")
-
 ;; Configure org babel languages
-(org-babel-do-load-languages
- 'org-babel-load-languages
- '((emacs-lisp . t)
-   (mermaid . t)
-   (python . t)
-   (markdown . t)))
+(after! org
+  (org-babel-do-load-languages
+   'org-babel-load-languages
+   '((emacs-lisp . t)
+     (mermaid . t)
+     (python . t)
+     (markdown . t))))
 
 ;; Some useful settings for LISP coding - smartparens-strict-mode to enforce parenthesis to match. I map M-( to enclose the next expression as in paredit using a custom function. Prefix argument can be used to indicate how many expressions to enclose instead of just 1. E.g. C-u 3 M-( will enclose the next 3 sexps.
 (defun zz/sp-enclose-next-sexp (num)
@@ -1163,8 +1192,8 @@ end repeat\"")))
 ;; Graphviz for graph generation.
 (use-package! graphviz-dot-mode)
 
-;; I am learning Common LISP, which is well supported through the common-lisp Doom module, but I need to configure this in the ~/.slynkrc file for I/O in the Sly REPL to work fine (source).
-(setf slynk:*use-dedicated-output-stream* nil)
+;; Common LISP: uncomment the common-lisp module in init.el first, then enable:
+;; (setf slynk:*use-dedicated-output-stream* nil)
 
 ;; Other tools
 ;; Miscellaneous packages
@@ -1188,10 +1217,11 @@ end repeat\"")))
         "~/.elvish/package-data/elvish-themes/chain-summary-repos.json")
   (defadvice! +zz/load-magit-repositories ()
     :before #'magit-list-repositories
-    (setq magit-repository-directories
-          (seq-map (lambda (e) (cons e 0)) (json-read-file zz/repolist))))
+    (when (file-exists-p zz/repolist)
+      (setq magit-repository-directories
+            (seq-map (lambda (e) (cons e 0)) (json-read-file zz/repolist)))))
   (setq magit-repolist-columns
-        '(("NameAgro Tasks" 25 magit-repolist-column-ident nil)
+        '(("Name" 25 magit-repolist-column-ident nil)
           ("Status" 7 magit-repolist-column-flag nil)
           ("B<U" 3 magit-repolist-column-unpulled-from-upstream
            ((:right-align t)
@@ -1204,8 +1234,8 @@ end repeat\"")))
 
 ;; I prefer to use the GPG graphical PIN entry utility. This is achieved by setting epg-pinentry-mode (epa-pinentry-mode before Emacs 27) to nil instead of the default 'loopback.
 (after! epa
-  (set 'epg-pinentry-mode nil)
-  (setq epa-file-encrypt-to '("diego@zzamboni.org")))
+  (setq epg-pinentry-mode nil)
+  (setq epa-file-encrypt-to '("aumana@gmail.com")))
 
 ;; I find iedit absolutely indispensable when coding. In short: when you hit Ctrl-;, all occurrences of the symbol under the cursor (or the current selection) are highlighted, and any changes you make on one of them will be automatically applied to all others. It’s great for renaming variables in code, but it needs to be used with care, as it has no idea of semantics, it’s a plain string replacement, so it can inadvertently modify unintended parts of the code.
 (use-package! iedit
@@ -1318,24 +1348,20 @@ This function is designed to be called via `emacsclient -e`."
 (use-package! unfill
   :defer t
   :bind
-  ("M-q" . unfill-toggle)
-  ("A-q" . unfill-paragraph))
+  ("M-q" . unfill-toggle))
 
-(defun kdm/html2org-clipboard ()
-  "Convert clipboard contents from HTML to Org and then paste (yank)."
-  (interactive)
-  (kill-new (shell-command-to-string "osascript -e 'the clipboard as \"HTML\"' | perl -ne 'print chr foreach unpack(\"C*\",pack(\"H*\",substr($_,11,-3)))' | pandoc -f html -t json | pandoc -f json -t org --wrap=none"))
+(when IS-MAC
+  (defun kdm/html2org-clipboard ()
+    "Convert clipboard contents from HTML to Org and then paste (yank)."
+    (interactive)
+    (kill-new (shell-command-to-string "osascript -e 'the clipboard as \"HTML\"' | perl -ne 'print chr foreach unpack(\"C*\",pack(\"H*\",substr($_,11,-3)))' | pandoc -f html -t json | pandoc -f json -t org --wrap=none"))
+    (yank)
+    (setcar org-emphasis-regexp-components " \t('\" {")
+    (setcar (nthcdr 1 org-emphasis-regexp-components) "- \t.,: !?;'\")}\\"))
 
-  (yank)
-
-  ;; This one is for the beginning char
-  (setcar org-emphasis-regexp-components " \t('\" {")
-  ;; This one is for the ending char.
-  (setcar (nthcdr 1 org-emphasis-regexp-components) "- \t.,: !?;'\")}\\"))
-
-(map! :localleader
-      (:prefix ("H" . "HTML") ; Creates a new "h" menu under SPC with "html" as the label
-       :desc "Paste HTML to Org" "p" #'kdm/html2org-clipboard))
+  (map! :localleader
+        (:prefix ("H" . "HTML")
+         :desc "Paste HTML to Org" "p" #'kdm/html2org-clipboard)))
 
 ;; Insert timestamp on the note heading automatically https://xiangji.me/2015/07/13/a-few-of-my-org-mode-customizations/
 (defun insert-inactive-timestamp ()
@@ -1406,9 +1432,42 @@ This function is designed to be called via `emacsclient -e`."
 
 ;; configuration markdown mode
 (after! markdown-mode
+  ;; insert ```mermaid, not ``` mermaid, when wrapping a region (SPC m i C)
+  (setq markdown-spaces-after-code-fence 0)
   (map! :map markdown-mode-map
         :localleader
-        :desc "Preview Mermaid" "m" #'markdown-mermaid-preview))
+        :desc "Preview Mermaid" "m" #'markdown-mermaid-preview
+        :desc "Preview file (HTML)" "P" #'zz/markdown-preview-html))
+
+;; Whole-buffer preview: mmdc turns ```mermaid blocks into SVGs, pandoc builds one
+;; self-contained HTML page, then it opens in the browser.
+(defun zz/markdown-preview-html ()
+  "Render the current Markdown buffer, Mermaid diagrams included, to HTML and open it."
+  (interactive)
+  (let* ((dir (make-temp-file "md-preview-" t))
+         (src (expand-file-name "src.md" dir))
+         (out (expand-file-name "out.md" dir))
+         (html (expand-file-name "preview.html" dir))
+         (q #'shell-quote-argument))
+    (write-region nil nil src nil 'silent) ; buffer contents, so unsaved edits show too
+    (message "Rendering Markdown preview...")
+    (make-process
+     :name "md-preview" :buffer (get-buffer-create "*md-preview*")
+     :command (list shell-file-name shell-command-switch
+                    (format "mmdc -q -i %s -o %s -e svg && pandoc %s -s --embed-resources --resource-path=%s --metadata pagetitle=%s -o %s"
+                            (funcall q src) (funcall q out) (funcall q out)
+                            (funcall q (concat dir path-separator default-directory))
+                            (funcall q (buffer-name)) (funcall q html)))
+     :sentinel (lambda (proc _event)
+                 (when (memq (process-status proc) '(exit signal))
+                   (if (and (zerop (process-exit-status proc)) (file-exists-p html))
+                       (browse-url-of-file html)
+                     (pop-to-buffer "*md-preview*")
+                     (message "Markdown preview failed, see *md-preview*")))))))
+
+;; mermaid-mode for .mmd files (C-c C-c compiles via mmdc)
+(use-package! mermaid-mode
+  :mode "\\.mmd\\'")
 
 
 ;; begin of configuration of GPTEL
@@ -1417,12 +1476,18 @@ This function is designed to be called via `emacsclient -e`."
 (use-package! gptel
   :defer t
   :config
+  ;; OpenRouter (pay-per-use, small allowance): cheap models only.
+  ;; Key lives in ~/.authinfo.gpg:  machine openrouter.ai login apikey password sk-or-...
   (setq gptel-backend
-        (gptel-make-ollama "Ollama"
-          :host "localhost:11434"
+        (gptel-make-openai "OpenRouter"
+          :host "openrouter.ai"
+          :endpoint "/api/v1/chat/completions"
           :stream t
-          :models '(qwen2.5-coder:0.5b)))
-  (setq gptel-model 'qwen2.5-coder:0.5b))
+          :key (lambda () (auth-source-pick-first-password :host "openrouter.ai"))
+          :models '(anthropic/claude-haiku-5.5
+                    deepseek/deepseek-v4.1-flash
+                    qwen/qwen3-coder-next)))
+  (setq gptel-model 'anthropic/claude-haiku-5.5))
 ;;
 ;;
 ;;end of configuration of gptel
