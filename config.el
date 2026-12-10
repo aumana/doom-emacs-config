@@ -10,15 +10,131 @@
 ;; Load variable abstractions for multi-platform support
 (load! "modules/00-vars")
 
-;; configuration for agent-sell https://github.com/xenodium/agent-shell
-(require 'acp)
-(require 'agent-shell)
-(setq agent-shell-google-authentication
-      (agent-shell-google-make-authentication :login t))
-(setq agent-shell-openai-authentication
-      (agent-shell-openai-make-authentication :login t))
-(setq agent-shell-qwen-authentication
-      (agent-shell-qwen-make-authentication :login t))
+;; configuration for agent-shell https://github.com/xenodium/agent-shell
+;; Claude Code via Claude subscription (no API key); start with M-x agent-shell-anthropic-start-claude-code
+(after! agent-shell
+  (require 'acp)
+  (require 'agent-shell-pi)
+  (setq agent-shell-anthropic-authentication
+        (agent-shell-anthropic-make-authentication :login t))
+  (setq agent-shell-google-authentication
+        (agent-shell-google-make-authentication :login t))
+  (setq agent-shell-openai-authentication
+        (agent-shell-openai-make-authentication :login t))
+  (setq agent-shell-qwen-authentication
+        (agent-shell-qwen-make-authentication :login t))
+
+  (defvar zz/agent-shell-pi-default-model-id
+    "openrouter/~deepseek/deepseek-flash-latest"
+    "Default model ID for Pi inside `agent-shell'.")
+
+  ;; Lazily inject OPENROUTER_API_KEY from ~/.authinfo.gpg when starting Pi.
+  (defun zz/agent-shell-pi-ensure-openrouter-env (&rest _)
+    "Populate `agent-shell-pi-environment' with `OPENROUTER_API_KEY' from auth-source."
+    (unless (seq-some (lambda (entry) (string-prefix-p "OPENROUTER_API_KEY=" entry))
+                      agent-shell-pi-environment)
+      (when-let* ((key (auth-source-pick-first-password :host "openrouter.ai")))
+        (setq agent-shell-pi-environment
+              (append (agent-shell-make-environment-variables
+                       "OPENROUTER_API_KEY" key)
+                      agent-shell-pi-environment)))))
+
+  ;; pi-acp implements ACP session/set_config_option instead of session/set_model.
+  (defun zz/agent-shell-pi-request-decorator (request)
+    "Translate `session/set_model' to `session/set_config_option' for `pi-acp'."
+    (if (equal (map-elt request :method) "session/set_model")
+        (let ((params (map-elt request :params)))
+          `((:method . "session/set_config_option")
+            (:params . ((sessionId . ,(map-elt params 'sessionId))
+                        (configId . "model")
+                        (value . ,(map-elt params 'modelId))))))
+      request))
+
+  (defun zz/agent-shell-pi-alist-set (alist key val)
+    "Return ALIST with KEY set to VAL."
+    (let ((cell (assq key alist)))
+      (if cell
+          (progn (setcdr cell val) alist)
+        (cons (cons key val) alist))))
+
+  (defun zz/agent-shell-pi-wrap-client (orig-fn &rest args)
+    "Attach Pi request translation decorator to client from ORIG-FN."
+    (let* ((client (apply orig-fn args))
+           (existing (cdr (assq :outgoing-request-decorator client)))
+           (decorator (if existing
+                          (lambda (req)
+                            (funcall existing (zz/agent-shell-pi-request-decorator req)))
+                        #'zz/agent-shell-pi-request-decorator)))
+      (zz/agent-shell-pi-alist-set client :outgoing-request-decorator decorator)))
+
+  (defun zz/agent-shell-pi-apply-default-model (config)
+    "Set :default-model-id on Pi CONFIG when `zz/agent-shell-pi-default-model-id' is set."
+    (zz/agent-shell-pi-alist-set
+     config :default-model-id (lambda () zz/agent-shell-pi-default-model-id)))
+
+  ;; `pi-acp' sends its startup banner (skills/extensions listing) as a
+  ;; `session/update' agent message right after `session/new'.  Agent-shell
+  ;; appends it after the initial prompt, so the buffer ends in read-only
+  ;; output with no input area and every keystroke fails.  Append a fresh
+  ;; prompt once initialization settles.
+  (defun zz/agent-shell-pi-ensure-input-area (&optional buffer)
+    "Append a Pi prompt to BUFFER when output consumed its input area."
+    (let ((buffer (or buffer (current-buffer))))
+      (when (buffer-live-p buffer)
+        (with-current-buffer buffer
+          (when (and (derived-mode-p 'agent-shell-mode)
+                     (eq (map-nested-elt (agent-shell--state) '(:agent-config :identifier)) 'pi)
+                     (not (shell-maker-busy))
+                     comint-last-prompt
+                     (< (cdr comint-last-prompt) (point-max))
+                     (text-property-not-all (cdr comint-last-prompt) (point-max) 'read-only nil))
+            (let ((inhibit-read-only t))
+              (shell-maker-finish-output :config shell-maker--config :success t)
+              (goto-char (point-max))))))))
+
+  (defun zz/agent-shell-pi-watch-initialization (orig-fn &rest args)
+    "Schedule a Pi input-area check after ORIG-FN emits an init event."
+    (let ((buffer (current-buffer))
+          (event (plist-get args :event)))
+      (prog1 (apply orig-fn args)
+        (when (memq event '(init-finished prompt-ready))
+          (dolist (delay '(0.5 3))
+            (run-with-timer delay nil #'zz/agent-shell-pi-ensure-input-area buffer))))))
+
+  (advice-add 'agent-shell-pi-make-client :before #'zz/agent-shell-pi-ensure-openrouter-env)
+  (advice-add 'agent-shell-pi-make-client :around #'zz/agent-shell-pi-wrap-client)
+  (advice-add 'agent-shell-pi-make-agent-config :filter-return #'zz/agent-shell-pi-apply-default-model)
+  (advice-add 'agent-shell--emit-event :around #'zz/agent-shell-pi-watch-initialization)
+  (when-let* ((pi-config (seq-find (lambda (cfg) (eq (cdr (assq :identifier cfg)) 'pi))
+                                   agent-shell-agent-configs)))
+    (zz/agent-shell-pi-apply-default-model pi-config)))
+
+;;; --- AGENT-SHELL KEYBINDINGS -----------------------------------------------
+;; agent-shell ships buffer-local keys (C-c C-v etc.) and its own transient menu,
+;; but no leader bindings, so its commands were only reachable via `SPC :'.
+(after! agent-shell
+  (map! :leader
+        (:prefix ("A" . "agent-shell")
+         :desc "Start / dwim" "a" #'agent-shell
+         :desc "Toggle shell" "b" #'agent-shell-toggle
+         :desc "New shell" "N" #'agent-shell-new-shell
+         :desc "New temp shell" "t" #'agent-shell-new-temp-shell
+         :desc "Fork session" "f" #'agent-shell-fork
+         :desc "Resume session" "r" #'agent-shell-resume-session
+         :desc "Set model" "v" #'agent-shell-set-session-model
+         :desc "Set mode" "M" #'agent-shell-set-session-mode
+         :desc "Cycle modes" "m" #'agent-shell-cycle-session-mode
+         :desc "Interrupt" "k" #'agent-shell-interrupt
+         :desc "Send dwim" "d" #'agent-shell-send-dwim
+         :desc "Send file" "F" #'agent-shell-send-file
+         :desc "Compose prompt" "w" #'agent-shell-prompt-compose
+         :desc "Insert file" "@" #'agent-shell-insert-file
+         :desc "Insert shell output" "!" #'agent-shell-insert-shell-command-output
+         :desc "Copy session id" "y" #'agent-shell-copy-session-id
+         :desc "Pi (OpenRouter)" "p" #'agent-shell-pi-start-agent
+         :desc "Claude Code" "c" #'agent-shell-anthropic-start-claude-code
+         :desc "ACP logs" "l" #'agent-shell-view-acp-logs
+         :desc "Command menu" "?" #'agent-shell-help-menu)))
 
 ;;; --- TTY SAFETY GUARDS -----------------------------------------------------
 (defvar zz/is-tty (not (display-graphic-p)))
